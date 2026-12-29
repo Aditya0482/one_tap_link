@@ -22,18 +22,27 @@ export class DatabaseService {
   public isPostgres: boolean = false;
   private isInitialized: boolean = false;
   private localOtpResets: Map<string, { otp: string; expiresAt: number }> = new Map();
+  private readonly MAX_LOCAL_OTPS = 5000;
+  private readonly TEMPLATE_CACHE_TTL_MS = 60 * 1000;
+  private publishedTemplatesCache: { data: Omit<Template, 'access_url'>[]; expiresAt: number } | null = null;
+  private allTemplatesCache: { data: Template[]; expiresAt: number } | null = null;
+  private cleanupTimer: NodeJS.Timeout | null = null;
 
   constructor() {
     const dbUrl = process.env.DATABASE_URL;
     if (dbUrl && dbUrl.trim().length > 0) {
       try {
         const isLocalhost = dbUrl.includes('localhost') || dbUrl.includes('127.0.0.1');
+        const poolMax = Math.max(5, Number(process.env.PG_POOL_MAX) || 20);
         this.pool = new Pool({
           connectionString: dbUrl,
           ssl: isLocalhost ? false : { rejectUnauthorized: false },
-          max: 10,
+          max: poolMax,
           idleTimeoutMillis: 30000,
-          connectionTimeoutMillis: 10000
+          connectionTimeoutMillis: 10000,
+          statement_timeout: 15000,
+          query_timeout: 15000,
+          keepAlive: true
         });
 
         // Prevent idle client errors from crashing the Node.js process
@@ -42,7 +51,7 @@ export class DatabaseService {
         });
 
         this.isPostgres = true;
-        console.log('[PostgreSQL] Database pool created with DATABASE_URL.');
+        console.log(`[PostgreSQL] Database pool created with DATABASE_URL (max: ${poolMax}).`);
       } catch (err) {
         console.error('[PostgreSQL] Failed to initialize connection pool, falling back to local storage:', err);
         this.pool = null;
@@ -51,6 +60,52 @@ export class DatabaseService {
     } else {
       console.log('[PostgreSQL] No DATABASE_URL provided. Running with local fallback store.');
       this.isPostgres = false;
+    }
+
+    // Periodically clean up expired OTP entries in memory and DB
+    this.cleanupTimer = setInterval(() => {
+      this.pruneExpiredLocalOtps();
+      if (this.isPostgres && this.pool && this.isInitialized) {
+        this.pool.query('DELETE FROM password_resets WHERE expires_at < NOW()').catch(() => {});
+      }
+    }, 5 * 60 * 1000);
+    if (typeof this.cleanupTimer.unref === 'function') {
+      this.cleanupTimer.unref();
+    }
+  }
+
+  private pruneExpiredLocalOtps(): void {
+    const now = Date.now();
+    for (const [key, entry] of this.localOtpResets.entries()) {
+      if (entry.expiresAt <= now) {
+        this.localOtpResets.delete(key);
+      }
+    }
+    if (this.localOtpResets.size > this.MAX_LOCAL_OTPS) {
+      const excess = this.localOtpResets.size - this.MAX_LOCAL_OTPS;
+      let removed = 0;
+      for (const key of this.localOtpResets.keys()) {
+        this.localOtpResets.delete(key);
+        removed++;
+        if (removed >= excess) break;
+      }
+    }
+  }
+
+  public invalidateTemplateCache(): void {
+    this.publishedTemplatesCache = null;
+    this.allTemplatesCache = null;
+  }
+
+  public async close(): Promise<void> {
+    if (this.cleanupTimer) {
+      clearInterval(this.cleanupTimer);
+      this.cleanupTimer = null;
+    }
+    jsonDb.flushSync();
+    if (this.pool) {
+      await this.pool.end().catch(() => {});
+      this.pool = null;
     }
   }
 
@@ -207,6 +262,20 @@ export class DatabaseService {
 
         // Seed initial data if tables are fresh
         await this.seedInitialData(client);
+
+        // Performance indexes for high-traffic queries (safe, does not alter data)
+        await client.query(`
+          CREATE INDEX IF NOT EXISTS idx_users_lower_email ON users (LOWER(email));
+          CREATE INDEX IF NOT EXISTS idx_orders_lower_cust_email ON orders (LOWER(customer_email));
+          CREATE INDEX IF NOT EXISTS idx_orders_user_id ON orders (user_id);
+          CREATE INDEX IF NOT EXISTS idx_orders_payment_ref ON orders (payment_reference);
+          CREATE INDEX IF NOT EXISTS idx_orders_created_at ON orders (created_at DESC);
+          CREATE INDEX IF NOT EXISTS idx_templates_status_created ON templates (status, created_at DESC);
+          CREATE INDEX IF NOT EXISTS idx_templates_lower_slug ON templates (LOWER(slug));
+          CREATE INDEX IF NOT EXISTS idx_pwd_resets_lower_email ON password_resets (LOWER(email));
+          CREATE INDEX IF NOT EXISTS idx_pwd_resets_expires_at ON password_resets (expires_at);
+        `).catch((idxErr) => console.warn('[PostgreSQL] Index creation notice:', idxErr?.message || idxErr));
+
         console.log('[PostgreSQL] Database tables initialized and verified.');
       } finally {
         client.release();
@@ -236,7 +305,7 @@ export class DatabaseService {
 
         for (let i = 0; i < envAdmins.length; i++) {
           const envAdmin = envAdmins[i];
-          const passHash = bcrypt.hashSync(envAdmin.password, 10);
+          const passHash = await bcrypt.hash(envAdmin.password, 10);
 
           const existingRes = await client.query(
             `SELECT id FROM admins WHERE LOWER(email) = $1 LIMIT 1`,
@@ -332,7 +401,7 @@ export class DatabaseService {
     const id = `usr_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
     const now = new Date().toISOString();
 
-    const passwordHash = data.password ? bcrypt.hashSync(data.password.trim(), 10) : null;
+    const passwordHash = data.password ? await bcrypt.hash(data.password.trim(), 10) : null;
 
     if (this.isPostgres && this.pool) {
       const res = await this.pool.query(
@@ -378,7 +447,7 @@ export class DatabaseService {
       const user = res.rows[0];
       if (!user.password_hash) return null;
 
-      const isMatch = bcrypt.compareSync(password, user.password_hash);
+      const isMatch = await bcrypt.compare(password, user.password_hash);
       if (!isMatch) return null;
 
       return {
@@ -465,7 +534,7 @@ export class DatabaseService {
       }
       const admin = res.rows[0];
       const isEnvMatch = !!(matchedEnvAdmin && password === matchedEnvAdmin.password);
-      const isHashMatch = admin.password_hash ? bcrypt.compareSync(password, admin.password_hash) : false;
+      const isHashMatch = admin.password_hash ? await bcrypt.compare(password, admin.password_hash) : false;
 
       if (!isHashMatch && !isEnvMatch) return null;
 
@@ -487,8 +556,8 @@ export class DatabaseService {
   public async setAdminPassword(email: string, newPassword: string): Promise<AdminUser> {
     const cleanEmail = email.trim().toLowerCase();
     const id = `adm_${Date.now()}`;
-    const salt = bcrypt.genSaltSync(10);
-    const hash = bcrypt.hashSync(newPassword, salt);
+    const salt = await bcrypt.genSalt(10);
+    const hash = await bcrypt.hash(newPassword, salt);
     const now = new Date().toISOString();
 
     if (this.isPostgres && this.pool) {
@@ -567,6 +636,10 @@ export class DatabaseService {
   // ==========================================
   public async getPublishedTemplates(): Promise<Omit<Template, 'access_url'>[]> {
     if (this.isPostgres && this.pool) {
+      const now = Date.now();
+      if (this.publishedTemplatesCache && this.publishedTemplatesCache.expiresAt > now) {
+        return this.publishedTemplatesCache.data.map(t => ({ ...t }));
+      }
       const res = await this.pool.query(
         `SELECT id, title, slug, description, category, price, original_price, sale_price,
                 thumbnail_url, demo_url, features, included_items, faq, images, sheet_preview,
@@ -575,32 +648,40 @@ export class DatabaseService {
          WHERE status = 'Published'
          ORDER BY created_at DESC`
       );
-      return res.rows.map(this.mapTemplateRow);
+      const mapped = res.rows.map(this.mapTemplateRow);
+      this.publishedTemplatesCache = { data: mapped, expiresAt: now + this.TEMPLATE_CACHE_TTL_MS };
+      return mapped.map(t => ({ ...t }));
     }
     return jsonDb.getPublishedTemplates();
   }
 
   public async getAllTemplates(): Promise<Template[]> {
     if (this.isPostgres && this.pool) {
+      const now = Date.now();
+      if (this.allTemplatesCache && this.allTemplatesCache.expiresAt > now) {
+        return this.allTemplatesCache.data.map(t => ({ ...t }));
+      }
       const res = await this.pool.query(
         `SELECT * FROM templates ORDER BY created_at DESC`
       );
-      return res.rows.map(this.mapTemplateRow);
+      const mapped = res.rows.map(this.mapTemplateRow);
+      this.allTemplatesCache = { data: mapped, expiresAt: now + this.TEMPLATE_CACHE_TTL_MS };
+      return mapped.map(t => ({ ...t }));
     }
     return jsonDb.getAllTemplatesAdmin();
   }
 
   public async getTemplateById(id: string, includeAccessUrl = false): Promise<Template | null> {
     if (this.isPostgres && this.pool) {
-      const res = await this.pool.query('SELECT * FROM templates WHERE id = $1', [id]);
-      if (res.rows.length === 0) return null;
-      const t = this.mapTemplateRow(res.rows[0]);
-      if (!includeAccessUrl && t.status !== 'Published') return null;
+      const all = await this.getAllTemplates();
+      const found = all.find(t => t.id === id);
+      if (!found) return null;
+      if (!includeAccessUrl && found.status !== 'Published') return null;
       if (!includeAccessUrl) {
-        const { access_url, ...safe } = t;
+        const { access_url, ...safe } = found;
         return safe as Template;
       }
-      return t;
+      return { ...found };
     }
     return jsonDb.getTemplateById(id, includeAccessUrl);
   }
@@ -608,15 +689,15 @@ export class DatabaseService {
   public async getTemplateBySlug(slug: string, includeAccessUrl = false): Promise<Template | null> {
     const cleanSlug = slug.trim().toLowerCase();
     if (this.isPostgres && this.pool) {
-      const res = await this.pool.query('SELECT * FROM templates WHERE LOWER(slug) = $1', [cleanSlug]);
-      if (res.rows.length === 0) return null;
-      const t = this.mapTemplateRow(res.rows[0]);
-      if (!includeAccessUrl && t.status !== 'Published') return null;
+      const all = await this.getAllTemplates();
+      const found = all.find(t => (t.slug || '').trim().toLowerCase() === cleanSlug);
+      if (!found) return null;
+      if (!includeAccessUrl && found.status !== 'Published') return null;
       if (!includeAccessUrl) {
-        const { access_url, ...safe } = t;
+        const { access_url, ...safe } = found;
         return safe as Template;
       }
-      return t;
+      return { ...found };
     }
     return jsonDb.getTemplateBySlug(cleanSlug, includeAccessUrl);
   }
@@ -673,6 +754,7 @@ export class DatabaseService {
         ]
       );
       jsonDb.createTemplate(data);
+      this.invalidateTemplateCache();
       const res = await this.getTemplateById(id, true);
       return res!;
     }
@@ -731,6 +813,7 @@ export class DatabaseService {
         ]
       );
       jsonDb.updateTemplate(id, updates);
+      this.invalidateTemplateCache();
       return await this.getTemplateById(id, true);
     }
 
@@ -747,6 +830,7 @@ export class DatabaseService {
         `DELETE FROM templates WHERE id = $1 OR LOWER(slug) = $2 OR LOWER(title) = $3`,
         [cleanId, cleanSlug || cleanId, cleanTitle || cleanId]
       );
+      this.invalidateTemplateCache();
     }
 
     return jsonDb.deleteTemplate(id, slug, title);
@@ -760,6 +844,7 @@ export class DatabaseService {
         WHERE a.id < b.id 
           AND (LOWER(a.slug) = LOWER(b.slug) OR LOWER(a.title) = LOWER(b.title))
       `);
+      this.invalidateTemplateCache();
       return res.rowCount || 0;
     }
     return jsonDb.cleanupDuplicates().length;
@@ -953,85 +1038,102 @@ export class DatabaseService {
     const now = new Date().toISOString();
 
     if (this.isPostgres && this.pool) {
-      // 1. Check if already marked paid for this payment ID
-      const existingPayRes = await this.pool.query(
-        `SELECT * FROM orders WHERE razorpay_payment_id = $1 OR payment_reference = $1`,
-        [params.razorpay_payment_id]
-      );
-      if (existingPayRes.rows.length > 0 && existingPayRes.rows[0].payment_status === 'Paid') {
-        const row = existingPayRes.rows[0];
-        row.access_url = template.access_url;
-        return this.mapOrderRow(row);
+      const client = await this.pool.connect();
+      let finalRow: any;
+      try {
+        await client.query('BEGIN');
+        // Serialize concurrent verify + webhook calls for the same Razorpay order ID
+        await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [params.razorpay_order_id]);
+
+        // 1. Check if already marked paid for this payment ID
+        const existingPayRes = await client.query(
+          `SELECT * FROM orders WHERE razorpay_payment_id = $1 OR payment_reference = $1 LIMIT 1`,
+          [params.razorpay_payment_id]
+        );
+        if (existingPayRes.rows.length > 0 && existingPayRes.rows[0].payment_status === 'Paid') {
+          await client.query('COMMIT');
+          const row = existingPayRes.rows[0];
+          row.access_url = template.access_url;
+          return this.mapOrderRow(row);
+        }
+
+        // 2. Find pending order by razorpay_order_id
+        const pendingRes = await client.query(
+          `SELECT * FROM orders WHERE razorpay_order_id = $1 LIMIT 1`,
+          [params.razorpay_order_id]
+        );
+
+        let orderId: string;
+        if (pendingRes.rows.length > 0) {
+          orderId = pendingRes.rows[0].id;
+          await client.query(
+            `UPDATE orders SET
+              payment_status = 'Paid',
+              access_status = 'Granted',
+              payment_reference = $1,
+              razorpay_payment_id = $1,
+              user_id = COALESCE(user_id, $2),
+              customer_name = COALESCE($3, customer_name),
+              customer_email = COALESCE($4, customer_email),
+              access_url = $5,
+              updated_at = $6
+            WHERE id = $7`,
+            [
+              params.razorpay_payment_id,
+              params.user_id || null,
+              params.customer_name?.trim() || null,
+              params.customer_email?.trim().toLowerCase() || null,
+              template.access_url,
+              now,
+              orderId
+            ]
+          );
+        } else {
+          // Fresh order creation
+          orderId = `ord_${Date.now()}_${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
+          await client.query(
+            `INSERT INTO orders (
+              id, customer_name, customer_email, user_id, template_id, template_title,
+              template_thumbnail, amount, currency, payment_status, access_status,
+              payment_reference, razorpay_order_id, razorpay_payment_id, access_url,
+              created_at, updated_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
+            [
+              orderId,
+              (params.customer_name || 'Customer').trim(),
+              (params.customer_email || 'customer@example.com').trim().toLowerCase(),
+              params.user_id || null,
+              template.id,
+              template.title,
+              template.thumbnail_url,
+              template.sale_price ?? template.price,
+              'INR',
+              'Paid',
+              'Granted',
+              params.razorpay_payment_id,
+              params.razorpay_order_id,
+              params.razorpay_payment_id,
+              template.access_url,
+              now,
+              now
+            ]
+          );
+        }
+
+        const finalRes = await client.query('SELECT * FROM orders WHERE id = $1', [orderId]);
+        finalRow = finalRes.rows[0];
+        await client.query('COMMIT');
+      } catch (txErr) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw txErr;
+      } finally {
+        client.release();
       }
 
-      // 2. Find pending order by razorpay_order_id
-      const pendingRes = await this.pool.query(
-        `SELECT * FROM orders WHERE razorpay_order_id = $1 LIMIT 1`,
-        [params.razorpay_order_id]
-      );
-
-      let orderId: string;
-      if (pendingRes.rows.length > 0) {
-        orderId = pendingRes.rows[0].id;
-        await this.pool.query(
-          `UPDATE orders SET
-            payment_status = 'Paid',
-            access_status = 'Granted',
-            payment_reference = $1,
-            razorpay_payment_id = $1,
-            user_id = COALESCE(user_id, $2),
-            customer_name = COALESCE($3, customer_name),
-            customer_email = COALESCE($4, customer_email),
-            access_url = $5,
-            updated_at = $6
-          WHERE id = $7`,
-          [
-            params.razorpay_payment_id,
-            params.user_id || null,
-            params.customer_name?.trim() || null,
-            params.customer_email?.trim().toLowerCase() || null,
-            template.access_url,
-            now,
-            orderId
-          ]
-        );
-      } else {
-        // Fresh order creation
-        orderId = `ord_${Date.now()}_${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
-        await this.pool.query(
-          `INSERT INTO orders (
-            id, customer_name, customer_email, user_id, template_id, template_title,
-            template_thumbnail, amount, currency, payment_status, access_status,
-            payment_reference, razorpay_order_id, razorpay_payment_id, access_url,
-            created_at, updated_at
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
-          [
-            orderId,
-            (params.customer_name || 'Customer').trim(),
-            (params.customer_email || 'customer@example.com').trim().toLowerCase(),
-            params.user_id || null,
-            template.id,
-            template.title,
-            template.thumbnail_url,
-            template.sale_price ?? template.price,
-            'INR',
-            'Paid',
-            'Granted',
-            params.razorpay_payment_id,
-            params.razorpay_order_id,
-            params.razorpay_payment_id,
-            template.access_url,
-            now,
-            now
-          ]
-        );
-      }
-
-      // Sync local JSON db
+      // Sync local JSON db asynchronously (debounced, non-blocking)
       jsonDb.markRazorpayOrderPaid(params);
 
-      const finalRes = await this.pool.query('SELECT * FROM orders WHERE id = $1', [orderId]);
-      return this.mapOrderRow(finalRes.rows[0]);
+      return this.mapOrderRow(finalRow);
     }
 
     return jsonDb.markRazorpayOrderPaid(params);
@@ -1066,9 +1168,11 @@ export class DatabaseService {
       const res = await this.pool.query(query, params);
       const orders = res.rows.map(this.mapOrderRow);
 
-      // Attach latest template access_url
+      // Attach latest template access_url using cached template map (avoids N+1 DB queries)
+      const allTemplates = await this.getAllTemplates();
+      const templateMap = new Map(allTemplates.map(t => [t.id, t]));
       for (const ord of orders) {
-        const tmpl = await this.getTemplateById(ord.template_id, true);
+        const tmpl = templateMap.get(ord.template_id);
         if (tmpl) {
           ord.access_url = tmpl.access_url;
           ord.template_title = tmpl.title;
@@ -1081,6 +1185,41 @@ export class DatabaseService {
 
     const fallback = jsonDb.getUserOrders(cleanUid || 'guest-checkout', cleanEmail);
     return this.deduplicateOrders(fallback);
+  }
+
+  public async getDashboardStats(): Promise<{
+    total_sales: number;
+    total_orders: number;
+    total_templates: number;
+    published_templates: number;
+    recent_orders: Order[];
+  }> {
+    if (this.isPostgres && this.pool) {
+      const [orderStatsRes, recentRes, tplStatsRes] = await Promise.all([
+        this.pool.query(`
+          SELECT
+            COUNT(*)::int AS total_orders,
+            COALESCE(SUM(CASE WHEN payment_status = 'Paid' THEN amount ELSE 0 END), 0)::numeric AS total_sales
+          FROM orders
+        `),
+        this.pool.query(`SELECT * FROM orders ORDER BY created_at DESC LIMIT 10`),
+        this.pool.query(`
+          SELECT
+            COUNT(*)::int AS total_templates,
+            COUNT(*) FILTER (WHERE status = 'Published')::int AS published_templates
+          FROM templates
+        `)
+      ]);
+
+      return {
+        total_sales: Number(orderStatsRes.rows[0]?.total_sales || 0),
+        total_orders: Number(orderStatsRes.rows[0]?.total_orders || 0),
+        total_templates: Number(tplStatsRes.rows[0]?.total_templates || 0),
+        published_templates: Number(tplStatsRes.rows[0]?.published_templates || 0),
+        recent_orders: recentRes.rows.map(this.mapOrderRow)
+      };
+    }
+    return jsonDb.getDashboardStats();
   }
 
   public async getAllOrders(): Promise<Order[]> {
@@ -1284,7 +1423,10 @@ export class DatabaseService {
     const id = `otp_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
     const expiresAt = new Date(Date.now() + expiresMinutes * 60 * 1000);
 
-    // In-memory fallback
+    // In-memory fallback (keep bounded)
+    if (this.localOtpResets.size >= this.MAX_LOCAL_OTPS) {
+      this.pruneExpiredLocalOtps();
+    }
     this.localOtpResets.set(cleanEmail, { otp: otpCode, expiresAt: expiresAt.getTime() });
 
     if (this.isPostgres && this.pool) {
@@ -1338,8 +1480,8 @@ export class DatabaseService {
       return { success: false, error: 'Invalid or expired OTP verification code. Please request a new code.' };
     }
 
-    const salt = bcrypt.genSaltSync(10);
-    const passwordHash = bcrypt.hashSync(newPassword.trim(), salt);
+    const salt = await bcrypt.genSalt(10);
+    const passwordHash = await bcrypt.hash(newPassword.trim(), salt);
     const now = new Date().toISOString();
 
     // Delete used OTP

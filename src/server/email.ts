@@ -191,7 +191,8 @@ export async function sendOtpEmail({ to, otp, userName, replyTo }: SendOtpEmailO
         'Authorization': `Bearer ${apiKey}`,
         'Content-Type': 'application/json'
       },
-      body: JSON.stringify(emailPayload)
+      body: JSON.stringify(emailPayload),
+      signal: AbortSignal.timeout(10000)
     });
 
     const data: any = await response.json();

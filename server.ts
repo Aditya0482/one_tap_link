@@ -11,15 +11,52 @@ import express, { Request, Response, NextFunction } from 'express';
 import path from 'node:path';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
+import zlib from 'node:zlib';
+import { promisify } from 'node:util';
 import { createServer as createViteServer } from 'vite';
 import { pgDb } from './src/server/pgDb';
 import { sendOtpEmail } from './src/server/email';
 import { TemplateStatus, PaymentStatus, AccessStatus } from './src/types';
 
-// In-memory session store for tokens (both admin and user)
+const gzipAsync = promisify(zlib.gzip);
+
+// Bounded in-memory session store for tokens (both admin and user)
+const MAX_SESSIONS = 10000;
 const sessions = new Map<string, { userId: string; email: string; role: 'admin' | 'user'; expiresAt: number }>();
 
+function pruneSessions(): void {
+  const now = Date.now();
+  for (const [token, session] of sessions.entries()) {
+    if (session.expiresAt <= now) {
+      sessions.delete(token);
+    }
+  }
+  if (sessions.size > MAX_SESSIONS) {
+    const excess = sessions.size - MAX_SESSIONS;
+    let removed = 0;
+    for (const token of sessions.keys()) {
+      sessions.delete(token);
+      removed++;
+      if (removed >= excess) break;
+    }
+  }
+}
+
+function getActiveSession(token: string | null) {
+  if (!token) return null;
+  const session = sessions.get(token);
+  if (!session) return null;
+  if (session.expiresAt < Date.now()) {
+    sessions.delete(token);
+    return null;
+  }
+  return session;
+}
+
 function createSessionToken(userId: string, email: string, role: 'admin' | 'user' = 'admin'): string {
+  if (sessions.size >= MAX_SESSIONS) {
+    pruneSessions();
+  }
   const token = crypto.randomBytes(32).toString('hex');
   // 7-day session
   const expiresAt = Date.now() + 7 * 24 * 60 * 60 * 1000;
@@ -34,10 +71,9 @@ function adminAuthMiddleware(req: Request, res: Response, next: NextFunction) {
   }
 
   const token = authHeader.substring(7);
-  const session = sessions.get(token);
+  const session = getActiveSession(token);
 
-  if (!session || session.expiresAt < Date.now() || session.role !== 'admin') {
-    if (session) sessions.delete(token);
+  if (!session || session.role !== 'admin') {
     return res.status(401).json({ error: 'Unauthorized: Session expired or invalid' });
   }
 
@@ -45,29 +81,151 @@ function adminAuthMiddleware(req: Request, res: Response, next: NextFunction) {
   next();
 }
 
-// In-memory rate limiting store: key -> Array of timestamps
-const rateLimits = new Map<string, number[]>();
+// Bounded in-memory rate limiting store: key -> { timestamps, windowMs }
+const MAX_RATE_LIMIT_ENTRIES = 50000;
+const rateLimits = new Map<string, { timestamps: number[]; windowMs: number }>();
 
-function createRateLimiter(windowMs: number, maxRequests: number, message: string = 'Too many requests, please try again later.') {
+function pruneRateLimits(): void {
+  const now = Date.now();
+  for (const [key, entry] of rateLimits.entries()) {
+    const valid = entry.timestamps.filter(t => now - t < entry.windowMs);
+    if (valid.length === 0) {
+      rateLimits.delete(key);
+    } else {
+      entry.timestamps = valid;
+    }
+  }
+  if (rateLimits.size > MAX_RATE_LIMIT_ENTRIES) {
+    const excess = rateLimits.size - MAX_RATE_LIMIT_ENTRIES;
+    let removed = 0;
+    for (const key of rateLimits.keys()) {
+      rateLimits.delete(key);
+      removed++;
+      if (removed >= excess) break;
+    }
+  }
+}
+
+function getClientIp(req: Request): string {
+  const forwarded = req.headers['x-forwarded-for'];
+  if (typeof forwarded === 'string' && forwarded.length > 0) {
+    return forwarded.split(',')[0].trim().slice(0, 64);
+  }
+  return (req.ip || req.socket.remoteAddress || 'unknown').slice(0, 64);
+}
+
+function createRateLimiter(
+  windowMs: number,
+  maxRequests: number,
+  message: string = 'Too many requests, please try again later.',
+  keyPrefix?: string
+) {
   return (req: Request, res: Response, next: NextFunction) => {
-    const rawIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() || req.ip || req.socket.remoteAddress || 'unknown';
-    const key = `${req.path}_${rawIp}`;
+    const rawIp = getClientIp(req);
+    const key = `${keyPrefix || req.path}_${rawIp}`;
     const now = Date.now();
-    const timestamps = rateLimits.get(key) || [];
-    const validTimestamps = timestamps.filter(t => now - t < windowMs);
+    const existing = rateLimits.get(key);
+    const validTimestamps = existing ? existing.timestamps.filter(t => now - t < windowMs) : [];
 
     if (validTimestamps.length >= maxRequests) {
+      if (existing) {
+        existing.timestamps = validTimestamps;
+      }
       return res.status(429).json({ error: message });
     }
 
+    if (!existing && rateLimits.size >= MAX_RATE_LIMIT_ENTRIES) {
+      pruneRateLimits();
+    }
+
     validTimestamps.push(now);
-    rateLimits.set(key, validTimestamps);
+    rateLimits.set(key, { timestamps: validTimestamps, windowMs });
     next();
   };
 }
 
-// Track OTP verification attempts per email to prevent brute-force
-const otpAttemptsMap = new Map<string, number>();
+// Track OTP verification attempts per email to prevent brute-force (bounded with TTL)
+const MAX_OTP_ATTEMPTS = 10000;
+const OTP_ATTEMPTS_TTL_MS = 30 * 60 * 1000;
+const otpAttemptsMap = new Map<string, { count: number; expiresAt: number }>();
+
+function getOtpFailedAttempts(email: string): number {
+  const entry = otpAttemptsMap.get(email);
+  if (!entry) return 0;
+  if (entry.expiresAt <= Date.now()) {
+    otpAttemptsMap.delete(email);
+    return 0;
+  }
+  return entry.count;
+}
+
+function setOtpFailedAttempts(email: string, count: number): void {
+  if (!otpAttemptsMap.has(email) && otpAttemptsMap.size >= MAX_OTP_ATTEMPTS) {
+    pruneOtpAttempts();
+  }
+  otpAttemptsMap.set(email, { count, expiresAt: Date.now() + OTP_ATTEMPTS_TTL_MS });
+}
+
+function pruneOtpAttempts(): void {
+  const now = Date.now();
+  for (const [email, entry] of otpAttemptsMap.entries()) {
+    if (entry.expiresAt <= now) {
+      otpAttemptsMap.delete(email);
+    }
+  }
+  if (otpAttemptsMap.size > MAX_OTP_ATTEMPTS) {
+    const excess = otpAttemptsMap.size - MAX_OTP_ATTEMPTS;
+    let removed = 0;
+    for (const email of otpAttemptsMap.keys()) {
+      otpAttemptsMap.delete(email);
+      removed++;
+      if (removed >= excess) break;
+    }
+  }
+}
+
+// Periodically evict expired sessions, rate limit entries, and OTP counters to prevent OOM
+const memoryCleanupTimer = setInterval(() => {
+  pruneSessions();
+  pruneRateLimits();
+  pruneOtpAttempts();
+}, 5 * 60 * 1000);
+if (typeof memoryCleanupTimer.unref === 'function') {
+  memoryCleanupTimer.unref();
+}
+
+// Lightweight async gzip middleware for JSON API responses > 1 KB
+function jsonGzipMiddleware(req: Request, res: Response, next: NextFunction) {
+  const acceptEncoding = req.headers['accept-encoding'];
+  if (typeof acceptEncoding !== 'string' || !acceptEncoding.includes('gzip')) {
+    return next();
+  }
+
+  const originalJson = res.json.bind(res);
+  res.json = ((body: any) => {
+    const payload = JSON.stringify(body);
+    if (!payload || payload.length < 1024 || res.headersSent) {
+      return originalJson(body);
+    }
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Vary', 'Accept-Encoding');
+    gzipAsync(payload)
+      .then((compressed) => {
+        if (res.headersSent) return;
+        res.setHeader('Content-Encoding', 'gzip');
+        res.setHeader('Content-Length', String(compressed.length));
+        res.end(compressed);
+      })
+      .catch(() => {
+        if (!res.headersSent) {
+          originalJson(body);
+        }
+      });
+    return res;
+  }) as any;
+
+  next();
+}
 
 async function startServer() {
   const app = express();
@@ -75,6 +233,10 @@ async function startServer() {
   const distPath = path.join(process.cwd(), 'dist');
   const hasDist = fs.existsSync(path.join(distPath, 'index.html'));
   const isProduction = process.env.NODE_ENV === 'production' || hasDist;
+
+  // Trust reverse proxy (Railway / Cloudflare) for accurate client IP & rate limiting
+  app.set('trust proxy', 1);
+  app.disable('x-powered-by');
 
   // 1. HTTP Security Headers
   app.use((_req, res, next) => {
@@ -86,17 +248,45 @@ async function startServer() {
   });
 
   // Rate Limiting Instances
+  const globalApiLimiter = createRateLimiter(60 * 1000, 120, 'Too many requests. Please slow down and try again shortly.', 'global_api');
   const authLimiter = createRateLimiter(15 * 60 * 1000, 15, 'Too many attempts. Please try again after 15 minutes.');
   const contactLimiter = createRateLimiter(15 * 60 * 1000, 5, 'Too many messages sent. Please wait a few minutes before submitting another inquiry.');
   const orderCreateLimiter = createRateLimiter(5 * 60 * 1000, 10, 'Too many order requests. Please wait a moment before trying again.');
   const otpSendLimiter = createRateLimiter(15 * 60 * 1000, 5, 'Too many verification code requests. Please wait a few minutes.');
   const otpVerifyLimiter = createRateLimiter(15 * 60 * 1000, 10, 'Too many verification attempts. Please try again later.');
 
+  // Apply gentle global rate limit to API routes (excluding health check and payment webhooks)
+  app.use('/api', (req, res, next) => {
+    if (req.path === '/health' || req.path === '/razorpay/webhook') {
+      return next();
+    }
+    return globalApiLimiter(req, res, next);
+  });
+
+  // Compress larger JSON API responses asynchronously when supported by client
+  app.use('/api', jsonGzipMiddleware);
+
   // Initialize PostgreSQL database & tables (with local store fallback)
   await pgDb.initialize();
 
-  app.use(express.json({ limit: '10mb' }));
-  app.use(express.urlencoded({ extended: true }));
+  // Only allow large 10mb JSON bodies on authenticated admin image upload endpoint
+  const imageUploadJsonParser = express.json({ limit: '10mb' });
+  const webhookJsonParser = express.json({ limit: '1mb' });
+  const defaultJsonParser = express.json({ limit: '256kb' });
+
+  app.use((req, res, next) => {
+    if (req.path === '/api/admin/upload-image') {
+      return adminAuthMiddleware(req, res, (err?: any) => {
+        if (err) return next(err);
+        return imageUploadJsonParser(req, res, next);
+      });
+    }
+    if (req.path === '/api/razorpay/webhook') {
+      return webhookJsonParser(req, res, next);
+    }
+    return defaultJsonParser(req, res, next);
+  });
+  app.use(express.urlencoded({ extended: true, limit: '256kb' }));
 
   // Basic API Health check
   app.get('/api/health', (req, res) => {
@@ -237,7 +427,7 @@ async function startServer() {
       const cleanEmail = email.trim().toLowerCase();
       const cleanOtp = otp.trim();
 
-      const failedAttempts = otpAttemptsMap.get(cleanEmail) || 0;
+      const failedAttempts = getOtpFailedAttempts(cleanEmail);
       if (failedAttempts >= 5) {
         await pgDb.invalidatePasswordResetOtp(cleanEmail).catch(() => {});
         return res.status(429).json({ 
@@ -248,7 +438,7 @@ async function startServer() {
       const isValid = await pgDb.verifyPasswordResetOtp(cleanEmail, cleanOtp);
       if (!isValid) {
         const nextAttempts = failedAttempts + 1;
-        otpAttemptsMap.set(cleanEmail, nextAttempts);
+        setOtpFailedAttempts(cleanEmail, nextAttempts);
         const remaining = 5 - nextAttempts;
         return res.status(400).json({ 
           error: remaining > 0 
@@ -281,7 +471,7 @@ async function startServer() {
         return res.status(400).json({ error: 'Password must be at least 6 characters long.' });
       }
 
-      const failedAttempts = otpAttemptsMap.get(cleanEmail) || 0;
+      const failedAttempts = getOtpFailedAttempts(cleanEmail);
       if (failedAttempts >= 5) {
         await pgDb.invalidatePasswordResetOtp(cleanEmail).catch(() => {});
         return res.status(429).json({ 
@@ -291,7 +481,7 @@ async function startServer() {
 
       const result = await pgDb.resetPasswordWithOtp(cleanEmail, cleanOtp, cleanPassword);
       if (!result.success) {
-        otpAttemptsMap.set(cleanEmail, failedAttempts + 1);
+        setOtpFailedAttempts(cleanEmail, failedAttempts + 1);
         return res.status(400).json({ error: result.error || 'Failed to reset password.' });
       }
 
@@ -315,9 +505,8 @@ async function startServer() {
       }
 
       const token = authHeader.substring(7);
-      const session = sessions.get(token);
-      if (!session || session.expiresAt < Date.now()) {
-        if (session) sessions.delete(token);
+      const session = getActiveSession(token);
+      if (!session) {
         return res.status(401).json({ error: 'Session expired' });
       }
 
@@ -355,6 +544,7 @@ async function startServer() {
   app.get('/api/templates', async (req, res) => {
     try {
       const templates = await pgDb.getPublishedTemplates();
+      res.setHeader('Cache-Control', 'public, max-age=30, stale-while-revalidate=60');
       res.json(templates);
     } catch (error) {
       console.error('Error fetching templates:', error);
@@ -375,6 +565,7 @@ async function startServer() {
         return res.status(404).json({ error: 'Template not found' });
       }
 
+      res.setHeader('Cache-Control', 'public, max-age=30, stale-while-revalidate=60');
       res.json(template);
     } catch (error) {
       console.error('Error fetching template:', error);
@@ -385,6 +576,7 @@ async function startServer() {
   // 3b. Razorpay Configuration (Public key info only)
   app.get('/api/razorpay/config', (_req, res) => {
     const creds = pgDb.getRazorpayCredentials();
+    res.setHeader('Cache-Control', 'public, max-age=60');
     res.json({
       is_configured: creds.is_configured,
       key_id: creds.is_configured ? creds.key_id : '',
@@ -440,7 +632,8 @@ async function startServer() {
                 customer_phone: cleanPhone,
                 user_id: user_id || ''
               }
-            })
+            }),
+            signal: AbortSignal.timeout(15000)
           });
 
           const rzpData = await rzpResponse.json().catch(() => ({}));
@@ -713,7 +906,7 @@ async function startServer() {
 
       const authHeader = req.headers.authorization;
       const token = authHeader?.startsWith('Bearer ') ? authHeader.substring(7) : null;
-      const session = token ? sessions.get(token) : null;
+      const session = getActiveSession(token);
 
       const isAdmin = session && session.role === 'admin';
       const isOwner = session && (
@@ -763,7 +956,7 @@ async function startServer() {
     try {
       const authHeader = req.headers.authorization;
       const token = authHeader?.startsWith('Bearer ') ? authHeader.substring(7) : null;
-      const session = token ? sessions.get(token) : null;
+      const session = getActiveSession(token);
 
       const userId = (req.params.userId || req.query.userId || '').toString().trim();
       const email = (req.query.email || '').toString().trim();
@@ -804,7 +997,7 @@ async function startServer() {
     try {
       const authHeader = req.headers.authorization;
       const token = authHeader?.startsWith('Bearer ') ? authHeader.substring(7) : null;
-      const session = token ? sessions.get(token) : null;
+      const session = getActiveSession(token);
 
       const userId = (req.query.userId || '').toString().trim();
       const email = (req.query.email || '').toString().trim().toLowerCase();
@@ -927,8 +1120,8 @@ async function startServer() {
       if (hasExistingAdmins) {
         const authHeader = req.headers.authorization;
         const token = authHeader?.startsWith('Bearer ') ? authHeader.substring(7) : null;
-        const session = token ? sessions.get(token) : null;
-        const isAuthorizedAdmin = session && session.role === 'admin' && session.expiresAt > Date.now();
+        const session = getActiveSession(token);
+        const isAuthorizedAdmin = session && session.role === 'admin';
 
         const configuredSecret = process.env.ADMIN_SETUP_SECRET;
         const isValidSecret = configuredSecret && admin_setup_secret === configuredSecret;
@@ -974,22 +1167,11 @@ async function startServer() {
     });
   });
 
-  // Admin Dashboard Stats
+  // Admin Dashboard Stats (SQL aggregated — avoids loading all orders into RAM)
   app.get('/api/admin/stats', adminAuthMiddleware, async (req, res) => {
     try {
-      const orders = await pgDb.getAllOrders();
-      const templates = await pgDb.getAllTemplates();
-
-      const paidOrders = orders.filter(o => o.payment_status === 'Paid');
-      const totalSales = paidOrders.reduce((sum, o) => sum + Number(o.amount || 0), 0);
-
-      res.json({
-        total_sales: totalSales,
-        total_orders: orders.length,
-        total_templates: templates.length,
-        published_templates: templates.filter(t => t.status === 'Published').length,
-        recent_orders: orders.slice(0, 10)
-      });
+      const stats = await pgDb.getDashboardStats();
+      res.json(stats);
     } catch (error) {
       console.error('Admin stats error:', error);
       res.status(500).json({ error: 'Failed to load stats' });
@@ -1128,11 +1310,9 @@ async function startServer() {
         return res.status(400).json({ error: 'Image data is required' });
       }
 
-      // If image is already a URL or Base64, return it directly or write to /uploads
+      // If image is already a URL or Base64, return it directly or write to /uploads asynchronously
       const uploadDir = path.join(process.cwd(), 'public', 'uploads');
-      if (!fs.existsSync(uploadDir)) {
-        fs.mkdirSync(uploadDir, { recursive: true });
-      }
+      await fs.promises.mkdir(uploadDir, { recursive: true });
 
       if (image.startsWith('data:image/')) {
         const matches = image.match(/^data:image\/([a-zA-Z0-9]+);base64,(.+)$/);
@@ -1147,7 +1327,7 @@ async function startServer() {
           const safeName = (name || `img_${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, '_');
           const fileName = `${safeName}-${Date.now().toString().slice(-6)}.${ext}`;
           const filePath = path.join(uploadDir, fileName);
-          fs.writeFileSync(filePath, Buffer.from(base64Data, 'base64'));
+          await fs.promises.writeFile(filePath, Buffer.from(base64Data, 'base64'));
           return res.json({ success: true, url: `/uploads/${fileName}` });
         }
       }
@@ -1172,26 +1352,31 @@ async function startServer() {
   // ==========================================
 
   const publicPath = path.join(process.cwd(), 'public');
-  app.use(express.static(publicPath));
+  const uploadsDir = path.resolve(publicPath, 'uploads');
 
-  app.get('/favicon.ico', (_req, res) => {
-    res.type('image/svg+xml').sendFile(path.join(publicPath, 'favicon.svg'));
+  // Serve /uploads asynchronously with browser caching and strict path confinement
+  app.use('/uploads', express.static(uploadsDir, {
+    maxAge: '7d',
+    etag: true,
+    lastModified: true,
+    dotfiles: 'deny',
+    fallthrough: false
+  }), (err: any, _req: Request, res: Response, _next: NextFunction) => {
+    if (err && (err.status === 404 || err.code === 'ENOENT')) {
+      return res.status(404).json({ error: 'Image not found' });
+    }
+    return res.status(403).json({ error: 'Access denied' });
   });
 
-  // Explicitly handle /uploads static files strictly restricted to uploads directory
-  const uploadsDir = path.resolve(publicPath, 'uploads');
-  app.use('/uploads', (req, res, _next) => {
-    const safeRelPath = path.normalize(req.path).replace(/^(\.\.[\/\\])+/, '');
-    const filePath = path.resolve(uploadsDir, '.' + safeRelPath);
+  app.use(express.static(publicPath, {
+    maxAge: '1d',
+    etag: true,
+    lastModified: true
+  }));
 
-    if (!filePath.startsWith(uploadsDir)) {
-      return res.status(403).json({ error: 'Access denied' });
-    }
-
-    if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
-      return res.sendFile(filePath);
-    }
-    return res.status(404).json({ error: 'Image not found' });
+  app.get('/favicon.ico', (_req, res) => {
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.type('image/svg+xml').sendFile(path.join(publicPath, 'favicon.svg'));
   });
 
   if (!isProduction) {
@@ -1213,11 +1398,33 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    app.use(express.static(distPath));
+    // Hashed Vite assets get long-term immutable caching; index.html always revalidates
+    app.use('/assets', express.static(path.join(distPath, 'assets'), {
+      maxAge: '1y',
+      immutable: true
+    }));
+    app.use(express.static(distPath, {
+      maxAge: '1d',
+      index: false
+    }));
     app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }
+
+  // Global Express error handler (payload-too-large, invalid JSON, unexpected errors)
+  app.use((err: any, req: Request, res: Response, _next: NextFunction) => {
+    if (res.headersSent) return;
+    if (err?.type === 'entity.too.large' || err?.status === 413) {
+      return res.status(413).json({ error: 'Request payload is too large.' });
+    }
+    if (err instanceof SyntaxError && 'body' in err) {
+      return res.status(400).json({ error: 'Invalid JSON request body.' });
+    }
+    console.error(`[Express Error] ${req.method} ${req.path}:`, err?.message || err);
+    return res.status(err?.status || 500).json({ error: 'Internal server error.' });
+  });
 
   const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`\n  🚀 OneTapLink Store is running!`);
@@ -1227,23 +1434,47 @@ async function startServer() {
     console.log(`  ➜  Database: ${pgDb.isPostgres ? 'PostgreSQL' : 'Local File Store'}\n`);
   });
 
+  // Load-balancer friendly timeouts (prevents 502s and hung sockets under load)
+  server.keepAliveTimeout = 65000;
+  server.headersTimeout = 66000;
+  server.requestTimeout = 30000;
+
   server.on('error', (err: any) => {
     console.error(`[Server Error on port ${PORT}]`, err?.message || err);
   });
 
+  let extraServer: ReturnType<typeof app.listen> | null = null;
   // If Railway assigned a dynamic PORT, also listen on 3000 so custom domain mapped to Port 3000 connects
   if (PORT !== 3000) {
     try {
-      const p3000 = app.listen(3000, '0.0.0.0', () => {
+      extraServer = app.listen(3000, '0.0.0.0', () => {
         console.log(`  ➜  Also listening on port 3000 for Railway custom domain router.`);
       });
-      p3000.on('error', (err: any) => {
+      extraServer.keepAliveTimeout = 65000;
+      extraServer.headersTimeout = 66000;
+      extraServer.requestTimeout = 30000;
+      extraServer.on('error', (err: any) => {
         console.log(`[Notice] Port 3000 bind status:`, err?.message || err);
       });
     } catch (e: any) {
       console.log('[Notice] Could not bind port 3000:', e?.message || e);
     }
   }
+
+  // Graceful shutdown for clean container restarts/deploys
+  let shuttingDown = false;
+  const gracefulShutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[Shutdown] Received ${signal}. Closing server gracefully...`);
+    clearInterval(memoryCleanupTimer);
+    server.close();
+    if (extraServer) extraServer.close();
+    await pgDb.close();
+    process.exit(0);
+  };
+  process.on('SIGTERM', () => { void gracefulShutdown('SIGTERM'); });
+  process.on('SIGINT', () => { void gracefulShutdown('SIGINT'); });
 }
 
 startServer();

@@ -72,6 +72,9 @@ export function getEnvAdmins(): Array<{ id: string; email: string; password: str
 
 class Database {
   private data: DatabaseSchema;
+  private saveTimer: NodeJS.Timeout | null = null;
+  private isWriting = false;
+  private pendingWrite = false;
 
   constructor() {
     this.data = this.loadData();
@@ -250,7 +253,9 @@ class Database {
 
   private saveDataDirect(data: DatabaseSchema) {
     try {
-      fs.writeFileSync(DB_FILE, JSON.stringify(data, null, 2), 'utf-8');
+      const tmpFile = `${DB_FILE}.tmp`;
+      fs.writeFileSync(tmpFile, JSON.stringify(data), 'utf-8');
+      fs.renameSync(tmpFile, DB_FILE);
     } catch (e) {
       console.error('Error writing database file:', e);
     }
@@ -260,19 +265,75 @@ class Database {
     const current = data || this.data;
     try {
       if (current.templates) {
-        fs.writeFileSync(TEMPLATES_PERM_FILE, JSON.stringify(current.templates, null, 2), 'utf-8');
+        const tmpTpl = `${TEMPLATES_PERM_FILE}.tmp`;
+        fs.writeFileSync(tmpTpl, JSON.stringify(current.templates), 'utf-8');
+        fs.renameSync(tmpTpl, TEMPLATES_PERM_FILE);
       }
       if (current.orders) {
-        fs.writeFileSync(ORDERS_PERM_FILE, JSON.stringify(current.orders, null, 2), 'utf-8');
+        const tmpOrd = `${ORDERS_PERM_FILE}.tmp`;
+        fs.writeFileSync(tmpOrd, JSON.stringify(current.orders), 'utf-8');
+        fs.renameSync(tmpOrd, ORDERS_PERM_FILE);
       }
     } catch (e) {
       console.error('Error syncing permanent ledger files:', e);
     }
   }
 
-  private save() {
+  private async writeFileAtomicAsync(targetPath: string, content: string): Promise<void> {
+    const tmpPath = `${targetPath}.${process.pid}.tmp`;
+    await fs.promises.writeFile(tmpPath, content, 'utf-8');
+    await fs.promises.rename(tmpPath, targetPath);
+  }
+
+  private async flushAsync(): Promise<void> {
+    if (this.isWriting) {
+      this.pendingWrite = true;
+      return;
+    }
+    this.isWriting = true;
+    try {
+      do {
+        this.pendingWrite = false;
+        const snapshot = this.data;
+        const mainJson = JSON.stringify(snapshot);
+        const tplJson = snapshot.templates ? JSON.stringify(snapshot.templates) : null;
+        const ordJson = snapshot.orders ? JSON.stringify(snapshot.orders) : null;
+
+        await this.writeFileAtomicAsync(DB_FILE, mainJson);
+        if (tplJson !== null) {
+          await this.writeFileAtomicAsync(TEMPLATES_PERM_FILE, tplJson);
+        }
+        if (ordJson !== null) {
+          await this.writeFileAtomicAsync(ORDERS_PERM_FILE, ordJson);
+        }
+      } while (this.pendingWrite);
+    } catch (e) {
+      console.error('Error flushing database files:', e);
+    } finally {
+      this.isWriting = false;
+    }
+  }
+
+  public flushSync(): void {
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
     this.saveDataDirect(this.data);
-    this.syncPermanentFiles();
+    this.syncPermanentFiles(this.data);
+  }
+
+  private save() {
+    // Debounce & offload JSON persistence so concurrent requests never block the event loop
+    // or corrupt backup files with overlapping writeFileSync calls.
+    if (this.saveTimer) return;
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = null;
+      void this.flushAsync();
+    }, 250);
+    if (typeof this.saveTimer.unref === 'function') {
+      this.saveTimer.unref();
+    }
   }
 
   // --- ADMIN AUTH ---
